@@ -4,12 +4,8 @@ use std::process::Command;
 use tempfile::TempDir;
 
 fn bulker_bin() -> PathBuf {
-    // Find the built binary
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // Remove test binary name
-    path.pop(); // Remove deps/
-    path.push("bulker");
-    path
+    // Set by cargo for integration tests, whatever the target folder layout
+    PathBuf::from(env!("CARGO_BIN_EXE_bulker"))
 }
 
 fn create_test_manifest(dir: &std::path::Path) -> PathBuf {
@@ -657,4 +653,56 @@ fn test_crate_digest_json_resolve_offline() {
     assert_eq!(v["commands"][0]["oci_digest"], "sha256:aaaa");
     assert!(v["commands"][1]["oci_digest"].is_null());
     assert_eq!(v["imports"], serde_json::json!(["bulker/alpine:default"]));
+}
+
+/// A tool must get its arguments exactly as typed, and be able to see the
+/// current folder. Arguments that matched a real path used to be replaced with
+/// the full path, which broke `jq .` and made `grep chr1 f.txt` silently miss.
+#[test]
+fn test_exec_passes_arguments_as_typed() {
+    let tmp = TempDir::new().unwrap();
+    let config_path = init_config(&tmp);
+    let cfg = config_path.to_str().unwrap();
+    install_test_crate(&tmp, &config_path);
+    let set = bulker_cmd(tmp.path())
+        .args(["config", "set", "-c", cfg, "container_engine=docker"]).output().unwrap();
+    assert!(set.status.success());
+
+    let cwd = tmp.path().canonicalize().unwrap().join("project");
+    fs::create_dir_all(cwd.join("chr1")).unwrap();
+    fs::write(cwd.join("f.txt"), "chr1").unwrap();
+
+    // -p prints the container command instead of running it
+    let printed = |args: &[&str]| {
+        let output = bulker_cmd(tmp.path())
+            .current_dir(&cwd)
+            .args(["exec", "-p", "-c", cfg, "bulker/test-crate:1.0.0", "--", "cowsay"])
+            .args(args)
+            .output().unwrap();
+        String::from_utf8_lossy(&output.stdout).trim_end().to_string()
+    };
+
+    let cmd = printed(&[".", "chr1", "f.txt"]);
+    assert!(cmd.ends_with("cowsay . chr1 f.txt"), "arguments were changed: {}", cmd);
+
+    // Even with no path in the arguments, the current folder must be mounted
+    let cmd = printed(&[]);
+    let mount = format!("--volume {0}:{0} ", cwd.display());
+    assert!(cmd.contains(&mount), "current folder is not mounted: {}", cmd);
+}
+
+/// Strict mode hides host programs, except the crate's host_commands.
+/// Those went missing in 0.0.15.
+#[test]
+fn test_exec_strict_keeps_host_commands() {
+    let tmp = TempDir::new().unwrap();
+    let config_path = init_config(&tmp);
+    install_test_crate(&tmp, &config_path);
+
+    let runs = |cmd: &str| bulker_cmd(tmp.path())
+        .args(["exec", "-s", "-c", config_path.to_str().unwrap(), "bulker/test-crate:1.0.0", "--", cmd])
+        .output().unwrap().status.success();
+
+    assert!(runs("ls"), "ls is in host_commands, so it must run in strict mode");
+    assert!(!runs("id"), "id is not in host_commands, so strict mode must hide it");
 }

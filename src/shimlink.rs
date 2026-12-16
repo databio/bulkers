@@ -47,8 +47,19 @@ pub fn shimlink_exec(command_name: &str, args: &[String]) -> Result<()> {
     let cratevars = parse_registry_paths(&crate_id, &config.bulker.default_namespace)?;
     let pkg = find_command_in_crates_with_imports(&config, &cratevars, actual_command)?;
 
-    // 3. Resolve argument paths and auto-mount directories
-    let (resolved_args, auto_mount_dirs) = resolve_arg_paths(args);
+    // 3. Find the folders the arguments point into, plus the current directory.
+    // Arguments are passed to the tool exactly as typed: the container runs in
+    // the same working directory, so relative paths mean the same thing there.
+    let cwd = std::env::current_dir().ok();
+    let auto_mount_dirs = arg_mount_dirs(args, cwd.as_deref());
+    let fixed_workdir = pkg.workdir.as_deref().map(|w| !w.is_empty()).unwrap_or(false);
+    let resolved_args: Vec<String> = if fixed_workdir {
+        // A command with its own `workdir` does not run in the current
+        // directory, so relative paths must still be made absolute for it.
+        resolve_arg_paths(args).0
+    } else {
+        args.to_vec()
+    };
 
     // 4. Merge volumes: config + command + auto-mount
     let mut volumes = if pkg.no_default_volumes {
@@ -434,7 +445,154 @@ pub fn build_apptainer_command(
 
 // ─── argument path resolution ────────────────────────────────────────────────
 
-/// Resolve file-like arguments to absolute paths and collect parent directories for auto-mounting.
+/// Folders that are never auto-mounted. Mounting the host's copy over the
+/// container's would replace the tool itself or its system files, and docker
+/// refuses a mount at `/`.
+const NEVER_AUTO_MOUNT: &[&str] = &[
+    "/", "/bin", "/sbin", "/lib", "/lib32", "/lib64",
+    "/usr", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64",
+    "/usr/local", "/usr/local/bin", "/usr/local/lib",
+    "/etc", "/proc", "/sys", "/dev", "/opt", "/var", "/run", "/boot", "/root",
+];
+
+fn is_system_dir(dir: &Path) -> bool {
+    NEVER_AUTO_MOUNT.iter().any(|d| dir == Path::new(d))
+}
+
+/// Remove `.` and `..` from an absolute path without touching the filesystem.
+fn lexical_clean(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => { out.pop(); }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Follow the symlinks in an absolute path one at a time. Returns every form
+/// the path takes on the way, from the path as given to the fully resolved one.
+/// Each form must exist inside the container for the first one to resolve there.
+fn symlink_hops(path: &Path) -> Vec<std::path::PathBuf> {
+    let mut cur = lexical_clean(path);
+    let mut hops = vec![cur.clone()];
+    'outer: for _ in 0..40 {
+        let comps: Vec<_> = cur.components().collect();
+        let mut prefix = std::path::PathBuf::new();
+        for (i, comp) in comps.iter().enumerate() {
+            prefix.push(comp.as_os_str());
+            let is_link = prefix.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+            if !is_link {
+                continue;
+            }
+            let Ok(target) = std::fs::read_link(&prefix) else { break 'outer };
+            let mut next = if target.is_absolute() {
+                target
+            } else {
+                prefix.parent().unwrap_or(Path::new("/")).join(target)
+            };
+            for rest in &comps[i + 1..] {
+                next.push(rest.as_os_str());
+            }
+            cur = lexical_clean(&next);
+            hops.push(cur.clone());
+            continue 'outer;
+        }
+        break;
+    }
+    hops
+}
+
+/// The pieces of one argument that could be paths: the argument itself, the
+/// value of `key=value` or `--flag=value`, and the items of a comma list.
+fn path_candidates(arg: &str) -> Vec<&str> {
+    let body = if arg.starts_with('-') {
+        match arg.split_once('=') {
+            Some((_, value)) => value,
+            None => return Vec::new(),
+        }
+    } else {
+        arg
+    };
+    let mut out = vec![body];
+    if let Some((_, value)) = body.split_once('=') {
+        out.push(value);
+    }
+    for piece in out.clone() {
+        if piece.contains(',') {
+            out.extend(piece.split(','));
+        }
+    }
+    out.retain(|c| !c.is_empty());
+    out
+}
+
+/// Collect the folders to mount so the tool can reach the current directory
+/// and every path named in its arguments. The arguments are not changed.
+///
+/// The folder that holds each argument is mounted, also when the argument does
+/// not exist yet (an output file). Symlinks are followed and every folder on the way
+/// is mounted, so a link that points outside the mounted folders still works.
+pub fn arg_mount_dirs(args: &[String], cwd: Option<&Path>) -> Vec<String> {
+    fn add(dirs: &mut Vec<String>, dir: &Path) {
+        let s = dir.to_string_lossy().to_string();
+        if is_system_dir(dir) {
+            log::debug!("Not auto-mounting system folder {}", s);
+            return;
+        }
+        // Skip a folder that is already inside a mounted one.
+        if dirs.iter().any(|d| dir.starts_with(d)) {
+            return;
+        }
+        dirs.push(s);
+    }
+
+    let mut dirs: Vec<String> = Vec::new();
+    if let Some(c) = cwd {
+        add(&mut dirs, c);
+    }
+
+    for arg in args {
+        for cand in path_candidates(arg) {
+            let p = Path::new(cand);
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                match cwd {
+                    Some(c) => c.join(p),
+                    None => continue,
+                }
+            };
+            if !abs.exists() {
+                // Not there yet, such as an output file. Skip it unless it names
+                // a folder that exists. A bare name lands in the current directory.
+                let has_dir_part = p.parent().map(|d| !d.as_os_str().is_empty()).unwrap_or(false);
+                if !has_dir_part || !abs.parent().is_some_and(|d| d.is_dir()) {
+                    continue;
+                }
+            }
+
+            for hop in symlink_hops(&abs) {
+                // Mount the folder that holds the file or folder, because tools
+                // also write beside their input (`run1` -> `run1.out`). When that
+                // is a system folder, mount just the folder that was named.
+                match hop.parent() {
+                    Some(parent) if !is_system_dir(parent) => add(&mut dirs, parent),
+                    _ if hop.is_dir() => add(&mut dirs, &hop),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    dirs
+}
+
+/// Legacy behavior, used only for commands with a fixed `workdir`: rewrite
+/// file-like arguments to absolute paths. The mount list it returns is unused.
 /// Returns (resolved_args, auto_mount_dirs).
 pub fn resolve_arg_paths(args: &[String]) -> (Vec<String>, Vec<String>) {
     let mut resolved_args = Vec::with_capacity(args.len());
@@ -539,8 +697,7 @@ pub fn load_cached_manifest(_config: &BulkerConfig, cratevars: &CrateVars) -> Re
 // ─── shimlink directory creation ─────────────────────────────────────────────
 
 /// Create a directory of symlinks pointing to the bulker binary, one per command.
-/// Also creates symlinks for host_commands pointing to the actual host binary.
-/// Returns the path to the created directory.
+/// Host commands are not handled here; see `create_host_command_wrappers`.
 pub fn create_shimlink_dir(manifest: &Manifest, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("Failed to create shimlink dir: {}", dir.display()))?;
@@ -572,11 +729,69 @@ pub fn create_shimlink_dir(manifest: &Manifest, dir: &Path) -> Result<()> {
         })?;
     }
 
-    // Host commands are not shimlinked — they remain on PATH naturally.
-    // Creating symlinks or wrappers for host commands (especially python3)
-    // breaks virtual environment detection, because CPython resolves the
-    // full symlink chain and loses track of pyvenv.cfg.
+    // Host commands get no entry here. In normal mode they stay on PATH.
+    // In strict mode, `create_host_command_wrappers` adds them.
 
+    Ok(())
+}
+
+/// Find `name` in the directories of `search_path` (a PATH-style string).
+/// Returns the path as found, without resolving symlinks, so that a venv's
+/// `bin/python3` stays a venv path.
+pub(crate) fn find_on_path(name: &str, search_path: &str, skip_dir: &Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    for dir in std::env::split_paths(search_path) {
+        if dir.as_os_str().is_empty() || dir == skip_dir {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Strict mode only: make each of the manifest's `host_commands` available in
+/// the shim directory. Strict mode replaces PATH with the shim directory, so
+/// without this the host commands are not found.
+///
+/// Each entry is a small `/bin/sh` script that execs the host binary by its
+/// absolute path. A symlink would be simpler, but CPython looks for
+/// `pyvenv.cfg` next to the path it was started as, so a symlinked `python3`
+/// loses its virtual environment. With `exec /abs/path`, the program sees its
+/// real path.
+///
+/// A container command with the same name wins, as it does in normal mode
+/// where the shim directory comes first on PATH. Call this after the shims of
+/// every crate have been created.
+pub fn create_host_command_wrappers(manifest: &Manifest, dir: &Path, search_path: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for host_cmd in &manifest.manifest.host_commands {
+        // Names only: a path separator would let a manifest write outside the shim dir.
+        if host_cmd.is_empty() || host_cmd.contains('/') {
+            log::warn!("Ignoring invalid host command name: '{}'", host_cmd);
+            continue;
+        }
+        let wrapper_path = dir.join(host_cmd);
+        if wrapper_path.symlink_metadata().is_ok() {
+            // A container command (or an earlier crate's wrapper) has this name.
+            continue;
+        }
+        let Some(host_path) = find_on_path(host_cmd, search_path, dir) else {
+            // Not an error: base crates list commands that some machines lack.
+            log::debug!("Host command not found on this machine: {}", host_cmd);
+            continue;
+        };
+        let quoted = host_path.to_string_lossy().replace('\'', "'\\''");
+        let script = format!("#!/bin/sh\nexec '{}' \"$@\"\n", quoted);
+        std::fs::write(&wrapper_path, script)
+            .with_context(|| format!("Failed to write host command wrapper: {}", wrapper_path.display()))?;
+        std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("Failed to make wrapper executable: {}", wrapper_path.display()))?;
+    }
     Ok(())
 }
 

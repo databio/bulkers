@@ -42,12 +42,23 @@ pub fn get_new_path(config: &BulkerConfig, cratelist: &[CrateVars], strict: bool
     let all_cratevars = imports::resolve_cratevars_with_imports(config, cratelist)?;
 
     let mut has_host_commands = false;
+    let mut manifests = Vec::new();
     for cv in &all_cratevars {
         let manifest = shimlink::load_cached_manifest(config, cv)?;
         if !manifest.manifest.host_commands.is_empty() {
             has_host_commands = true;
         }
         shimlink::create_shimlink_dir(&manifest, &shimdir)?;
+        manifests.push(manifest);
+    }
+
+    // Strict mode replaces PATH with the shimdir, so host_commands need an
+    // entry there. Done after all shims exist so container commands win.
+    if strict && has_host_commands {
+        let current_path = std::env::var("PATH").unwrap_or_default();
+        for manifest in &manifests {
+            shimlink::create_host_command_wrappers(manifest, &shimdir, &current_path)?;
+        }
     }
 
     let shimdir_str = shimdir.to_string_lossy().to_string();
