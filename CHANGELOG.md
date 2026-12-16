@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.0.18] - 2026-12-16
+
+### Fixed
+
+- Arguments are passed to the tool exactly as typed. Previously, any argument
+  that matched an existing file or folder was replaced with its full path, so
+  `jq .` and `find .` failed, and `grep chr1 f.txt` silently found nothing when
+  a folder named `chr1` existed.
+- The current directory is always mounted. Outside `$HOME`, tools used to see
+  an empty folder unless a path in it was given as an argument.
+- `host_commands` are available in strict mode again (`activate -s`,
+  `exec -s`). They went missing in 0.0.15.
+
+### Changed
+
+- Output that includes paths, such as logs, checksum files, and BAM `@PG`
+  lines, now shows paths as typed instead of full paths.
+- For a symlinked input, the tool sees the link's own path. An index that
+  exists only beside the real file is no longer found, the same as when the
+  tool runs natively.
+- Paths in `--flag=value`, `key=value`, and comma-separated arguments are now
+  auto-mounted too.
+- System folders such as `/etc`, `/usr/bin`, `/opt`, and `/var` are no longer
+  auto-mounted over the container's own. Folders inside `/opt` and `/var` still
+  are. To mount one anyway, list it under `volumes`.
+- Commands with `no_default_volumes` now see the current directory.
+
 ## [0.0.17] - 2026-10-23
 
 ### Added
