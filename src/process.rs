@@ -89,3 +89,13 @@ pub fn spawn_and_wait(program: &str, args: &[impl AsRef<std::ffi::OsStr>]) -> an
 pub fn spawn_shell_and_wait(shell_command: &str) -> anyhow::Result<i32> {
     spawn_and_wait("/bin/sh", &["-c", shell_command])
 }
+
+/// Quote words and join them with spaces, so a shell reads back the same words.
+/// Not `shell_words::join`: it leaves `{1,2}` bare, which bash expands.
+pub fn shell_join(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|w| shell_escape::escape(w.as_str().into()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}

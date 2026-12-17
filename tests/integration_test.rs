@@ -687,7 +687,7 @@ fn test_exec_passes_arguments_as_typed() {
 
     // Even with no path in the arguments, the current folder must be mounted
     let cmd = printed(&[]);
-    let mount = format!("--volume {0}:{0} ", cwd.display());
+    let mount = format!("--volume '{0}:{0}' ", cwd.display());
     assert!(cmd.contains(&mount), "current folder is not mounted: {}", cmd);
 }
 

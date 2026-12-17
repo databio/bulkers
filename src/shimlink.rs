@@ -128,7 +128,7 @@ pub fn shimlink_exec(command_name: &str, args: &[String]) -> Result<()> {
             &resolved_args,
             interactive,
             engine_path,
-        )
+        )?
     } else {
         build_docker_command(
             &config,
@@ -139,7 +139,7 @@ pub fn shimlink_exec(command_name: &str, args: &[String]) -> Result<()> {
             &resolved_args,
             interactive,
             engine_path,
-        )
+        )?
     };
 
     if cmd_vec.is_empty() {
@@ -148,7 +148,7 @@ pub fn shimlink_exec(command_name: &str, args: &[String]) -> Result<()> {
 
     // Print command instead of executing if BULKER_PRINT_COMMAND is set
     if std::env::var("BULKER_PRINT_COMMAND").is_ok() {
-        println!("{}", cmd_vec.join(" "));
+        println!("{}", process::shell_join(&cmd_vec));
         return Ok(());
     }
 
@@ -171,7 +171,7 @@ pub fn build_docker_command(
     args: &[String],
     interactive: bool,
     engine_path: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let mut cmd = vec![engine_path.to_string(), "run".to_string(), "--rm".to_string(), "--init".to_string()];
 
     // Always keep stdin open (-i) and auto-detect TTY (-t)
@@ -183,10 +183,10 @@ pub fn build_docker_command(
 
     // Emit --entrypoint flag when the manifest specifies one (non-interactive only).
     // In interactive mode, we want bash, not the pinned entrypoint.
-    let use_entrypoint = !interactive
-        && pkg.entrypoint.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
-    if use_entrypoint {
-        cmd.push(format!("--entrypoint={}", pkg.entrypoint.as_ref().unwrap()));
+    // The flag accepts only the program; its fixed arguments go after the image.
+    let entrypoint = if interactive { None } else { pkg.entrypoint_words()? };
+    if let Some(ref words) = entrypoint {
+        cmd.push(format!("--entrypoint={}", words[0]));
     }
 
     // Deprecation warnings
@@ -203,22 +203,19 @@ pub fn build_docker_command(
         );
     }
 
+    // Expand variables before splitting, so one variable can hold several flags
+    let docker_words = shell_words::split(&expand_path(docker_args))
+        .with_context(|| format!("'{}': cannot parse docker_args `{}`", pkg.command, docker_args))?;
+
     // Strip -t/--tty from docker_args — TTY is now auto-detected
-    if !docker_args.is_empty() {
-        let cleaned_args = strip_tty_flag(docker_args);
-        if cleaned_args != docker_args.trim() {
-            log::warn!(
-                "Ignoring -t/--tty in docker_args for '{}': TTY is now auto-detected by bulker",
-                pkg.command
-            );
-        }
-        if !cleaned_args.is_empty() {
-            let expanded_args = expand_path(&cleaned_args);
-            for part in shell_split(&expanded_args) {
-                cmd.push(part);
-            }
-        }
+    let cleaned_words = strip_tty_flag(&docker_words);
+    if cleaned_words != docker_words {
+        log::warn!(
+            "Ignoring -t/--tty in docker_args for '{}': TTY is now auto-detected by bulker",
+            pkg.command
+        );
     }
+    cmd.extend(cleaned_words);
 
     // User mapping (unless no_user)
     if !pkg.no_user {
@@ -276,8 +273,9 @@ pub fn build_docker_command(
     if interactive {
         // Shell wrapper: launch bash
         cmd.push("bash".to_string());
-    } else if use_entrypoint {
-        // --entrypoint already emitted; args go straight to the overridden entrypoint.
+    } else if let Some(ref words) = entrypoint {
+        // --entrypoint already emitted; only its fixed arguments are left.
+        cmd.extend_from_slice(&words[1..]);
     } else if let Some(ref dc) = pkg.docker_command {
         if !dc.is_empty() {
             cmd.push(dc.clone());
@@ -291,7 +289,7 @@ pub fn build_docker_command(
         cmd.push(arg.clone());
     }
 
-    cmd
+    Ok(cmd)
 }
 
 /// Ensure the apptainer SIF image exists, pulling from docker:// if missing.
@@ -366,7 +364,7 @@ pub fn build_apptainer_command(
     args: &[String],
     interactive: bool,
     engine_path: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let (_, apptainer_fullpath) = crate::manifest::apptainer_image_paths(
         &pkg.docker_image,
         config.bulker.apptainer_image_folder.as_deref(),
@@ -388,12 +386,9 @@ pub fn build_apptainer_command(
 
     // Apptainer-specific args
     if let Some(ref aa) = pkg.apptainer_args {
-        if !aa.is_empty() {
-            let expanded_args = expand_path(aa);
-            for part in shell_split(&expanded_args) {
-                cmd.push(part);
-            }
-        }
+        let words = shell_words::split(&expand_path(aa))
+            .with_context(|| format!("'{}': cannot parse apptainer_args `{}`", pkg.command, aa))?;
+        cmd.extend(words);
     }
 
     // Volume binds (apptainer skips $HOME since it's auto-bound)
@@ -411,10 +406,8 @@ pub fn build_apptainer_command(
     // Command to run
     if interactive {
         cmd.push("bash".to_string());
-    } else if let Some(ref ep) = pkg.entrypoint {
-        if !ep.is_empty() {
-            cmd.push(ep.clone());
-        }
+    } else if let Some(words) = pkg.entrypoint_words()? {
+        cmd.extend(words);
     } else if let Some(ref ac) = pkg.apptainer_command {
         if !ac.is_empty() {
             log::warn!(
@@ -440,7 +433,7 @@ pub fn build_apptainer_command(
         cmd.push(arg.clone());
     }
 
-    cmd
+    Ok(cmd)
 }
 
 // ─── argument path resolution ────────────────────────────────────────────────
@@ -900,72 +893,29 @@ fn stdin_is_tty() -> bool {
     std::io::stdin().is_terminal()
 }
 
-/// Strip the `-t` / `--tty` flag from a docker_args string when stdin is not a TTY.
+/// Strip the `-t` / `--tty` flag from docker_args words.
 /// Converts `-it` to `-i`, `-ti` to `-i`, removes standalone `-t` and `--tty`,
 /// and strips `t` from compound short flags like `-dit` → `-di`.
-fn strip_tty_flag(args: &str) -> String {
-    let parts = shell_split(args);
+fn strip_tty_flag(words: &[String]) -> Vec<String> {
     let mut result = Vec::new();
-    for part in parts {
-        if part == "-t" || part == "--tty" {
+    for word in words {
+        if word == "-t" || word == "--tty" {
             continue;
         }
-        if part.starts_with('-') && !part.starts_with("--") && part.len() > 1 {
-            // Short flag cluster like -it, -ti, -dit
-            let stripped: String = part.chars().filter(|&c| c != 't').collect();
-            if stripped == "-" {
-                // Was just -t, already handled above, but guard against edge case
-                continue;
+        // Short flag cluster like -it, -ti, -dit. Stop at the first flag that takes
+        // a value, so that an attached value (-uroot, -v/tmp:/data) is left alone.
+        let cluster = word.strip_prefix('-').filter(|c| !c.starts_with('-')).unwrap_or("");
+        let switches = cluster.len() - cluster.trim_start_matches(['d', 'i', 'P', 'q', 't']).len();
+        if cluster[..switches].contains('t') {
+            let stripped = cluster[..switches].replace('t', "") + &cluster[switches..];
+            // Nothing is left of a cluster like -tt
+            if !stripped.is_empty() {
+                result.push(format!("-{}", stripped));
             }
-            result.push(stripped);
         } else {
-            result.push(part);
+            result.push(word.clone());
         }
     }
-    result.join(" ")
-}
-
-/// Simple shell-like argument splitting (handles quoted strings).
-fn shell_split(s: &str) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut current = String::new();
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-    let mut escape_next = false;
-
-    for ch in s.chars() {
-        if escape_next {
-            current.push(ch);
-            escape_next = false;
-            continue;
-        }
-
-        match ch {
-            '\\' if !in_single_quote => {
-                escape_next = true;
-            }
-            '\'' if !in_double_quote => {
-                in_single_quote = !in_single_quote;
-            }
-            '"' if !in_single_quote => {
-                in_double_quote = !in_double_quote;
-            }
-            ' ' | '\t' if !in_single_quote && !in_double_quote => {
-                if !current.is_empty() {
-                    result.push(current.clone());
-                    current.clear();
-                }
-            }
-            _ => {
-                current.push(ch);
-            }
-        }
-    }
-
-    if !current.is_empty() {
-        result.push(current);
-    }
-
     result
 }
 
@@ -1034,24 +984,6 @@ mod tests {
     }
 
     #[test]
-    fn test_shell_split_simple() {
-        let result = shell_split("--gpus all --shm-size 8g");
-        assert_eq!(result, vec!["--gpus", "all", "--shm-size", "8g"]);
-    }
-
-    #[test]
-    fn test_shell_split_quoted() {
-        let result = shell_split("--label \"my label\" --name test");
-        assert_eq!(result, vec!["--label", "my label", "--name", "test"]);
-    }
-
-    #[test]
-    fn test_shell_split_single_quoted() {
-        let result = shell_split("--env 'FOO=bar baz'");
-        assert_eq!(result, vec!["--env", "FOO=bar baz"]);
-    }
-
-    #[test]
     fn test_build_docker_command_basic() {
         let config = BulkerConfig::test_default();
         let pkg = PackageCommand {
@@ -1063,7 +995,7 @@ mod tests {
         let envvars = vec!["DISPLAY".to_string()];
         let args = vec!["view".to_string(), "test.bam".to_string()];
 
-        let cmd = build_docker_command(&config, &pkg, &volumes, &envvars, "", &args, false, "docker");
+        let cmd = build_docker_command(&config, &pkg, &volumes, &envvars, "", &args, false, "docker").unwrap();
 
         assert_eq!(cmd[0], "docker");
         assert_eq!(cmd[1], "run");
@@ -1090,7 +1022,7 @@ mod tests {
             docker_image: "quay.io/biocontainers/samtools:1.9".to_string(),
             ..Default::default()
         };
-        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], true, "docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], true, "docker").unwrap();
         // Interactive flag controls bash launch, not -it (TTY is auto-detected)
         assert!(cmd.contains(&"bash".to_string()));
         // -i or -it depending on TTY state
@@ -1106,7 +1038,7 @@ mod tests {
             no_user: true,
             ..Default::default()
         };
-        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "docker").unwrap();
         // Should NOT contain --user= or system volumes
         let cmd_str = cmd.join(" ");
         assert!(!cmd_str.contains("--user="));
@@ -1122,7 +1054,7 @@ mod tests {
             docker_image: "myimage:latest".to_string(),
             ..Default::default()
         };
-        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "docker").unwrap();
         assert!(!cmd.contains(&"--network=host".to_string()));
     }
 
@@ -1135,7 +1067,7 @@ mod tests {
             docker_image: "myimage:latest".to_string(),
             ..Default::default()
         };
-        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "docker").unwrap();
         let cmd_str = cmd.join(" ");
         assert!(!cmd_str.contains("/etc/passwd"));
     }
@@ -1149,7 +1081,7 @@ mod tests {
             no_network: true,
             ..Default::default()
         };
-        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "docker").unwrap();
         assert!(!cmd.contains(&"--network=host".to_string()));
     }
 
@@ -1162,7 +1094,7 @@ mod tests {
             docker_command: Some("python3".to_string()),
             ..Default::default()
         };
-        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &["--version".to_string()], false, "docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &["--version".to_string()], false, "docker").unwrap();
         // Should use docker_command instead of command
         assert!(cmd.contains(&"python3".to_string()));
     }
@@ -1177,7 +1109,7 @@ mod tests {
         };
         let home = std::env::var("HOME").unwrap();
         let docker_args = "--volume=${HOME}/R/4.0:/usr/local/lib/R/host-site-library";
-        let cmd = build_docker_command(&config, &pkg, &[], &[], docker_args, &[], false, "docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], docker_args, &[], false, "docker").unwrap();
         let cmd_str = cmd.join(" ");
         // ${HOME} should be expanded, not passed literally
         assert!(!cmd_str.contains("${HOME}"), "env var not expanded: {}", cmd_str);
@@ -1194,7 +1126,7 @@ mod tests {
             ..Default::default()
         };
 
-        let cmd = build_apptainer_command(&config, &pkg, &[], &[], &[], false, "apptainer");
+        let cmd = build_apptainer_command(&config, &pkg, &[], &[], &[], false, "apptainer").unwrap();
         assert_eq!(cmd[0], "apptainer");
         assert_eq!(cmd[1], "exec");
         // Should contain the SIF path
@@ -1302,7 +1234,7 @@ mod tests {
             docker_image: "quay.io/biocontainers/samtools:1.9".to_string(),
             ..Default::default()
         };
-        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "/usr/bin/docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "/usr/bin/docker").unwrap();
         assert_eq!(cmd[0], "/usr/bin/docker");
     }
 
@@ -1315,7 +1247,7 @@ mod tests {
             docker_image: "quay.io/biocontainers/samtools:1.9".to_string(),
             ..Default::default()
         };
-        let cmd = build_apptainer_command(&config, &pkg, &[], &[], &[], false, "/usr/local/bin/apptainer");
+        let cmd = build_apptainer_command(&config, &pkg, &[], &[], &[], false, "/usr/local/bin/apptainer").unwrap();
         assert_eq!(cmd[0], "/usr/local/bin/apptainer");
     }
 
@@ -1452,6 +1384,12 @@ mod tests {
 
     // ─── strip_tty_flag tests ────────────────────────────────────────────────
 
+    /// Strip a space-separated list of flags
+    fn strip_tty(args: &str) -> String {
+        let words: Vec<String> = args.split_whitespace().map(String::from).collect();
+        strip_tty_flag(&words).join(" ")
+    }
+
     #[test]
     fn test_build_docker_command_strips_tty_from_docker_args() {
         let config = BulkerConfig::test_default();
@@ -1461,7 +1399,7 @@ mod tests {
             ..Default::default()
         };
         // docker_args has -it; the -t should be stripped (TTY is auto-detected)
-        let cmd = build_docker_command(&config, &pkg, &[], &[], "-it", &[], false, "docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "-it", &[], false, "docker").unwrap();
         // -t from docker_args should be stripped; verify -i from docker_args is present
         let docker_args_idx = cmd.iter().position(|a| a == "--init").unwrap() + 2; // skip auto-detected -i/-it
         assert!(cmd[docker_args_idx..].contains(&"-i".to_string()),
@@ -1470,33 +1408,33 @@ mod tests {
 
     #[test]
     fn test_strip_tty_flag_it() {
-        assert_eq!(strip_tty_flag("-it"), "-i");
+        assert_eq!(strip_tty("-it"), "-i");
     }
 
     #[test]
     fn test_strip_tty_flag_ti() {
-        assert_eq!(strip_tty_flag("-ti"), "-i");
+        assert_eq!(strip_tty("-ti"), "-i");
     }
 
     #[test]
     fn test_strip_tty_flag_standalone_t() {
-        assert_eq!(strip_tty_flag("-t"), "");
+        assert_eq!(strip_tty("-t"), "");
     }
 
     #[test]
     fn test_strip_tty_flag_long_tty() {
-        assert_eq!(strip_tty_flag("--tty"), "");
+        assert_eq!(strip_tty("--tty"), "");
     }
 
     #[test]
     fn test_strip_tty_flag_no_tty_present() {
-        assert_eq!(strip_tty_flag("-i --entrypoint jq"), "-i --entrypoint jq");
+        assert_eq!(strip_tty("-i --entrypoint jq"), "-i --entrypoint jq");
     }
 
     #[test]
     fn test_strip_tty_flag_mixed_args() {
         assert_eq!(
-            strip_tty_flag("--gpus all -it --shm-size 8g"),
+            strip_tty("--gpus all -it --shm-size 8g"),
             "--gpus all -i --shm-size 8g"
         );
     }
@@ -1504,19 +1442,24 @@ mod tests {
     #[test]
     fn test_strip_tty_flag_port_mapping_unchanged() {
         assert_eq!(
-            strip_tty_flag("-p 9200:9200 -p 9300:9300"),
+            strip_tty("-p 9200:9200 -p 9300:9300"),
             "-p 9200:9200 -p 9300:9300"
         );
     }
 
     #[test]
     fn test_strip_tty_flag_compound_dit() {
-        assert_eq!(strip_tty_flag("-dit"), "-di");
+        assert_eq!(strip_tty("-dit"), "-di");
+    }
+
+    #[test]
+    fn test_strip_tty_flag_attached_value_unchanged() {
+        assert_eq!(strip_tty("-uroot -v/tmp:/data -itwtmp"), "-uroot -v/tmp:/data -iwtmp");
     }
 
     #[test]
     fn test_strip_tty_flag_empty() {
-        assert_eq!(strip_tty_flag(""), "");
+        assert_eq!(strip_tty(""), "");
     }
 
     // ─── allowlist env var tests ──────────────────────────────────────────
@@ -1595,7 +1538,7 @@ mod tests {
             docker_image: "img:latest".to_string(),
             ..Default::default()
         };
-        let cmd = build_docker_command(&config, &pkg, &[], &allowlist, "", &[], false, "docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &allowlist, "", &[], false, "docker").unwrap();
         let cmd_str = cmd.join(" ");
         assert!(cmd_str.contains("--env DISPLAY"), "allowlisted var should be present: {}", cmd_str);
         assert!(cmd_str.contains("--env LANG"), "allowlisted var should be present: {}", cmd_str);
@@ -1613,7 +1556,7 @@ mod tests {
             ..Default::default()
         };
         let envvars = vec!["DISPLAY".to_string()];
-        let cmd = build_apptainer_command(&config, &pkg, &[], &envvars, &[], false, "apptainer");
+        let cmd = build_apptainer_command(&config, &pkg, &[], &envvars, &[], false, "apptainer").unwrap();
         assert!(cmd.contains(&"--cleanenv".to_string()), "apptainer should always have --cleanenv: {:?}", cmd);
     }
 
@@ -1641,7 +1584,7 @@ mod tests {
             ..Default::default()
         };
         let volumes = vec!["/tmp".to_string()];
-        let cmd = build_docker_command(&config, &pkg, &volumes, &[], "", &[], false, "docker");
+        let cmd = build_docker_command(&config, &pkg, &volumes, &[], "", &[], false, "docker").unwrap();
         let cmd_str = cmd.join(" ");
         assert!(cmd_str.contains("--volume /tmp:/tmp"), "tmpdir should be mounted: {}", cmd_str);
     }
@@ -1657,7 +1600,7 @@ mod tests {
             ..Default::default()
         };
         let volumes = vec!["/tmp".to_string()];
-        let cmd = build_apptainer_command(&config, &pkg, &volumes, &[], &[], false, "apptainer");
+        let cmd = build_apptainer_command(&config, &pkg, &volumes, &[], &[], false, "apptainer").unwrap();
         let cmd_str = cmd.join(" ");
         assert!(cmd_str.contains("-B /tmp:/tmp"), "tmpdir should be bound in apptainer: {}", cmd_str);
     }
@@ -1673,7 +1616,7 @@ mod tests {
             ..Default::default()
         };
         let envvars = vec!["MY_TEST_VAR_APT".to_string()];
-        let cmd = build_apptainer_command(&config, &pkg, &[], &envvars, &[], false, "apptainer");
+        let cmd = build_apptainer_command(&config, &pkg, &[], &envvars, &[], false, "apptainer").unwrap();
         assert!(cmd.contains(&"--env".to_string()), "should pass allowlisted vars: {:?}", cmd);
         assert!(cmd.contains(&"MY_TEST_VAR_APT=testval".to_string()), "should pass var=value: {:?}", cmd);
     }
@@ -1690,7 +1633,7 @@ mod tests {
             docker_image: "bioconductor/bioconductor_docker:latest".to_string(),
             ..Default::default()
         };
-        let cmd = build_apptainer_command(&config, &pkg, &[], &[], &[], false, "singularity");
+        let cmd = build_apptainer_command(&config, &pkg, &[], &[], &[], false, "singularity").unwrap();
         assert_eq!(cmd[0], "singularity");
         assert_eq!(cmd[1], "exec");
         let sif_arg = cmd.iter().find(|a| a.contains(".sif")).unwrap();
@@ -1709,7 +1652,7 @@ mod tests {
             entrypoint: Some("jq".to_string()),
             ..Default::default()
         };
-        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &["--version".to_string()], false, "docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &["--version".to_string()], false, "docker").unwrap();
         assert!(
             cmd.contains(&"--entrypoint=jq".to_string()),
             "expected --entrypoint=jq flag, got {:?}", cmd
@@ -1727,7 +1670,7 @@ mod tests {
             docker_image: "samtools:1.9".to_string(),
             ..Default::default()
         };
-        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "docker").unwrap();
         assert!(!cmd.iter().any(|a| a.starts_with("--entrypoint")));
         let image_idx = cmd.iter().position(|a| a == "samtools:1.9").unwrap();
         assert_eq!(cmd[image_idx + 1], "samtools");
@@ -1746,7 +1689,7 @@ mod tests {
             docker_command: Some("yq".to_string()),
             ..Default::default()
         };
-        let cmd = build_apptainer_command(&config, &pkg, &[], &[], &["--version".to_string()], false, "apptainer");
+        let cmd = build_apptainer_command(&config, &pkg, &[], &[], &["--version".to_string()], false, "apptainer").unwrap();
         let sif_idx = cmd.iter().position(|a| a.ends_with(".sif")).unwrap();
         assert_eq!(cmd[sif_idx + 1], "jq");
         assert_eq!(cmd[sif_idx + 2], "--version");
@@ -1761,7 +1704,7 @@ mod tests {
             docker_image: "samtools:1.9".to_string(),
             ..Default::default()
         };
-        let cmd = build_apptainer_command(&config, &pkg, &[], &[], &[], false, "apptainer");
+        let cmd = build_apptainer_command(&config, &pkg, &[], &[], &[], false, "apptainer").unwrap();
         let sif_idx = cmd.iter().position(|a| a.ends_with(".sif")).unwrap();
         assert_eq!(cmd[sif_idx + 1], "samtools");
     }
@@ -1775,10 +1718,68 @@ mod tests {
             entrypoint: Some("jq".to_string()),
             ..Default::default()
         };
-        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], true, "docker");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &[], true, "docker").unwrap();
         assert!(!cmd.iter().any(|a| a.starts_with("--entrypoint")),
             "interactive mode should not emit --entrypoint: {:?}", cmd);
         assert!(cmd.contains(&"bash".to_string()));
+    }
+
+    /// A command with the given `entrypoint`, and a config for either engine
+    fn entrypoint_fixture(entrypoint: &str) -> (BulkerConfig, PackageCommand) {
+        let mut config = BulkerConfig::test_default();
+        config.bulker.apptainer_image_folder = Some("/tmp/sif".to_string());
+        let pkg = PackageCommand {
+            command: "tuxsay".to_string(),
+            docker_image: "nsheff/cowsay".to_string(),
+            entrypoint: Some(entrypoint.to_string()),
+            ..Default::default()
+        };
+        (config, pkg)
+    }
+
+    #[test]
+    fn test_docker_entrypoint_arguments_go_before_user_arguments() {
+        let (config, pkg) = entrypoint_fixture("cowsay -f tux");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "", &["hi".to_string()], false, "docker").unwrap();
+        assert!(cmd.contains(&"--entrypoint=cowsay".to_string()), "{:?}", cmd);
+        let image_idx = cmd.iter().position(|a| a == "nsheff/cowsay").unwrap();
+        assert_eq!(cmd[image_idx + 1..], ["-f", "tux", "hi"]);
+    }
+
+    #[test]
+    fn test_apptainer_entrypoint_arguments_go_before_user_arguments() {
+        let (config, pkg) = entrypoint_fixture("cowsay -f tux");
+        let cmd = build_apptainer_command(&config, &pkg, &[], &[], &["hi".to_string()], false, "apptainer").unwrap();
+        let sif_idx = cmd.iter().position(|a| a.ends_with(".sif")).unwrap();
+        assert_eq!(cmd[sif_idx + 1..], ["cowsay", "-f", "tux", "hi"]);
+    }
+
+    #[test]
+    fn test_entrypoint_quoting() {
+        let (_, pkg) = entrypoint_fixture(r#"'/opt/My Tool/run' -T "U " ''"#);
+        let words = pkg.entrypoint_words().unwrap().unwrap();
+        assert_eq!(words, ["/opt/My Tool/run", "-T", "U ", ""]);
+    }
+
+    #[test]
+    fn test_bad_entrypoint_is_an_error_naming_the_command() {
+        for bad in ["", "  ", "''", "cowsay 'tux"] {
+            let (config, pkg) = entrypoint_fixture(bad);
+            let docker = build_docker_command(&config, &pkg, &[], &[], "", &[], false, "docker");
+            let apptainer = build_apptainer_command(&config, &pkg, &[], &[], &[], false, "apptainer");
+            for result in [docker, apptainer] {
+                let message = result.expect_err(bad).to_string();
+                assert!(message.contains("'tuxsay'"), "entrypoint `{}`: {}", bad, message);
+            }
+        }
+    }
+
+    #[test]
+    fn test_docker_args_keep_quoted_values_together() {
+        let (config, pkg) = entrypoint_fixture("cowsay");
+        let cmd = build_docker_command(&config, &pkg, &[], &[], "--label \"my label\"", &[], false, "docker").unwrap();
+        let label_idx = cmd.iter().position(|a| a == "--label").unwrap();
+        assert_eq!(cmd[label_idx + 1], "my label");
     }
 
     #[test]

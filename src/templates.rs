@@ -10,6 +10,8 @@ use tera::Tera;
 
 use crate::config::BulkerConfig;
 use crate::manifest::PackageCommand;
+use crate::process::shell_join;
+
 pub const DOCKER_EXE_TEMPLATE: &str = include_str!("../templates/docker_executable.tera");
 pub const DOCKER_SHELL_TEMPLATE: &str = include_str!("../templates/docker_shell.tera");
 pub const DOCKER_BUILD_TEMPLATE: &str = include_str!("../templates/docker_build.tera");
@@ -59,7 +61,7 @@ fn build_context(
     config: &BulkerConfig,
     pkg: &PackageCommand,
     extra_docker_args: &str,
-) -> tera::Context {
+) -> Result<tera::Context> {
     let mut ctx = tera::Context::new();
 
     // Merge volumes: config-level + command-level
@@ -98,6 +100,14 @@ fn build_context(
     ctx.insert("no_user", &pkg.no_user);
     ctx.insert("no_network", &pkg.no_network);
 
+    // Program and fixed arguments, each quoted for the shell script
+    let (entrypoint, entrypoint_args) = match pkg.entrypoint_words()? {
+        Some(words) => (shell_join(&words[..1]), shell_join(&words[1..])),
+        None => (String::new(), String::new()),
+    };
+    ctx.insert("entrypoint", &entrypoint);
+    ctx.insert("entrypoint_args", &entrypoint_args);
+
     // Docker-specific
     ctx.insert("docker_command", &pkg.docker_command.as_deref().unwrap_or(""));
     ctx.insert("workdir", &pkg.workdir.as_deref().unwrap_or(""));
@@ -116,7 +126,7 @@ fn build_context(
     ctx.insert("apptainer_args", &pkg.apptainer_args.as_deref().unwrap_or(""));
     ctx.insert("apptainer_command", &pkg.apptainer_command.as_deref().unwrap_or(""));
 
-    ctx
+    Ok(ctx)
 }
 
 /// Render an executable script from a template string.
@@ -131,7 +141,7 @@ pub fn render_template(
     tera.add_raw_template(template_name, template_content)
         .with_context(|| format!("Failed to parse template: {}", template_name))?;
 
-    let ctx = build_context(config, pkg, extra_docker_args);
+    let ctx = build_context(config, pkg, extra_docker_args)?;
     tera.render(template_name, &ctx)
         .with_context(|| format!("Failed to render template: {}", template_name))
 }
@@ -150,7 +160,7 @@ pub fn render_template_apptainer(
     tera.add_raw_template(template_name, template_content)
         .with_context(|| format!("Failed to parse template: {}", template_name))?;
 
-    let mut ctx = build_context(config, pkg, extra_docker_args);
+    let mut ctx = build_context(config, pkg, extra_docker_args)?;
     ctx.insert("apptainer_image", apptainer_image);
     ctx.insert("apptainer_fullpath", apptainer_fullpath);
 

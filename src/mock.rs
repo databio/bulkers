@@ -193,4 +193,26 @@ mod tests {
         assert!(result.contains("BULKER_MOCK_RECORD_FILE"));
         assert!(result.contains("#!/usr/bin/env python3"));
     }
+
+    /// Recording must run the same program as `bulker exec`. The shims used to
+    /// ignore `entrypoint` and run the command name instead.
+    #[test]
+    fn test_recording_shim_uses_entrypoint() {
+        let mut config = BulkerConfig::test_default();
+        config.bulker.apptainer_image_folder = Some("/tmp/sif".to_string());
+        let pkg = PackageCommand {
+            command: "tuxsay".to_string(),
+            docker_image: "nsheff/cowsay".to_string(),
+            entrypoint: Some("cowsay -f tux -T 'U '".to_string()),
+            docker_command: Some("ignored".to_string()),
+            ..Default::default()
+        };
+
+        let docker = render_real_shim(&config, templates::DOCKER_EXE_TEMPLATE, &pkg, false).unwrap();
+        assert!(docker.contains("--entrypoint=cowsay "), "{}", docker);
+        assert!(docker.ends_with("nsheff/cowsay -f tux -T 'U ' \"$@\"\n"), "{}", docker);
+
+        let apptainer = render_real_shim(&config, templates::APPTAINER_EXE_TEMPLATE, &pkg, true).unwrap();
+        assert!(apptainer.ends_with(".sif cowsay -f tux -T 'U ' \"$@\"\n"), "{}", apptainer);
+    }
 }

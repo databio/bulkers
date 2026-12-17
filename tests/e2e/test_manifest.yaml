@@ -6,6 +6,9 @@ manifest:
     docker_image: nsheff/cowsay
     docker_command: cowsay
     docker_args: "-i"
+  - command: tuxsay
+    docker_image: nsheff/cowsay
+    entrypoint: cowsay -f tux
   - command: fortune
     docker_image: nsheff/fortune
     docker_command: fortune

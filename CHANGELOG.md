@@ -1,5 +1,32 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- The `entrypoint` manifest field can hold fixed arguments after the program,
+  such as `entrypoint: cowsay -f tux`. They go before the arguments the user
+  types, under both Docker and Apptainer. Quotes work as in a shell.
+
+### Changed
+
+- `bulker exec -p` quotes the command it prints, so it can be pasted into a
+  shell. Before, a broken command could look correct when printed.
+- A blank `entrypoint` is now an error under both Docker and Apptainer.
+- An unclosed quote in `docker_args` or `apptainer_args` is now an error.
+
+### Fixed
+
+- Quoted values in `docker_args` stay together. `--label "note=my label"` used
+  to be split into two arguments. Empty quoted values are kept too, also in
+  `apptainer_args`.
+- A short flag in `docker_args` with its value attached, such as `-uroot` or
+  `-v/tmp:/data`, no longer loses the letter `t`.
+- `bulker mock record` uses `entrypoint`. It used to run the command name
+  instead.
+- `bulker mock record` works with Apptainer. It used to stop with a template
+  error.
+
 ## [0.0.18] - 2026-12-16
 
 ### Fixed

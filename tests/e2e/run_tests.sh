@@ -89,6 +89,15 @@ test_run_cowsay() {
     echo "$output" | grep -q "hello from bulker"
 }
 
+test_run_entrypoint_arguments() {
+    setup
+
+    # tuxsay runs "cowsay -f tux", so the picture must be a penguin
+    output=$("$BULKERS" exec -c "$CONFIG" bulker/test-crate:1.0.0 -- tuxsay "hello from tux" 2>&1)
+
+    echo "$output" | grep -q "hello from tux" && echo "$output" | grep -q "|o_o |"
+}
+
 test_run_exit_code() {
     setup
 
@@ -198,6 +207,7 @@ echo ""
 run_test test_init
 run_test test_load_and_build
 run_test test_run_cowsay
+run_test test_run_entrypoint_arguments
 run_test test_run_exit_code
 run_test test_activate_echo_and_source
 run_test test_run_strict_mode

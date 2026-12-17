@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use crate::config::BulkerConfig;
 use crate::digest;
-use crate::manifest::{CrateVars, Manifest, load_remote_manifest, parse_registry_path};
+use crate::manifest::{CrateVars, Manifest, PackageCommand, load_remote_manifest, parse_registry_path};
 use crate::templates;
 
 /// Maximum recursion depth for import resolution. Prevents stack overflow
@@ -238,6 +238,8 @@ pub fn pull_images(config: &BulkerConfig, manifest: &Manifest) -> Result<()> {
     let build_template = templates::get_build_template(config);
 
     for pkg in &manifest.manifest.commands {
+        // Pulling needs only the image, so a bad entrypoint must not stop it
+        let pkg = &PackageCommand { entrypoint: None, ..pkg.clone() };
         let extra_args = config.host_tool_specific_args(pkg, "docker_args");
 
         if is_apptainer {

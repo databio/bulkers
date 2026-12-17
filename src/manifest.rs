@@ -53,11 +53,10 @@ pub struct ManifestInner {
 pub struct PackageCommand {
     pub command: String,
     pub docker_image: String,
-    /// Binary to run inside the container. When set, bulker emits
-    /// `--entrypoint <entrypoint>` under docker and `<entrypoint>` as the
-    /// apptainer exec command. When unset, both engines fall back to
-    /// `pkg.command`. Replaces the deprecated `docker_command`,
-    /// `apptainer_command`, `singularity_command` chain.
+    /// Program to run inside the container, plus optional fixed arguments, on
+    /// one line with shell quoting (see `entrypoint_words`). When unset, both
+    /// engines fall back to `pkg.command`. Replaces the deprecated
+    /// `docker_command`, `apptainer_command`, `singularity_command` chain.
     #[serde(default)]
     pub entrypoint: Option<String>,
     #[serde(default)]
@@ -87,6 +86,20 @@ pub struct PackageCommand {
 }
 
 impl PackageCommand {
+    /// Program plus fixed arguments. None when `entrypoint` is unset.
+    ///
+    /// Called when the command runs, not when the manifest loads, so one bad
+    /// entry does not break the whole crate.
+    pub(crate) fn entrypoint_words(&self) -> Result<Option<Vec<String>>> {
+        let Some(ref ep) = self.entrypoint else { return Ok(None) };
+        let words = shell_words::split(ep)
+            .with_context(|| format!("'{}': cannot parse entrypoint `{}`", self.command, ep))?;
+        if words.first().map_or(true, |w| w.is_empty()) {
+            bail!("'{}': entrypoint is blank; name a program or remove the field", self.command);
+        }
+        Ok(Some(words))
+    }
+
     /// Merge docker_args from the command's `dockerargs` and `docker_args` fields,
     /// plus any extra args passed in (e.g., host-tool-specific or environment).
     pub(crate) fn merged_docker_args(&self, extra_args: &[&str]) -> String {
