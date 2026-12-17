@@ -26,6 +26,8 @@
   instead.
 - `bulker mock record` works with Apptainer. It used to stop with a template
   error.
+- A crate that fails to load no longer leaves an empty `bulker_*` folder in the
+  temp directory.
 
 ## [0.0.18] - 2026-12-16
 

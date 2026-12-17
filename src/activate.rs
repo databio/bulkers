@@ -24,14 +24,6 @@ pub struct ActivationResult {
 /// then returns the PATH string with the shimlink dir prepended.
 /// Auto-fetches manifests from the registry if not cached locally.
 pub fn get_new_path(config: &BulkerConfig, cratelist: &[CrateVars], strict: bool, force: bool) -> Result<ActivationResult> {
-    // Each activation gets its own shimdir. Sharing a shimdir between shells
-    // is a correctness bug: re-activation nukes a live shell's PATH.
-    let shimdir = tempfile::Builder::new()
-        .prefix("bulker_")
-        .tempdir()
-        .context("Failed to create shimlink temp directory")?
-        .keep();
-
     // Auto-fetch: ensure all manifests (and their imports) are cached
     for cv in cratelist {
         let mut visited = std::collections::HashSet::new();
@@ -41,6 +33,14 @@ pub fn get_new_path(config: &BulkerConfig, cratelist: &[CrateVars], strict: bool
     // Resolve all crates including imports (reads from manifest cache, not config)
     let all_cratevars = imports::resolve_cratevars_with_imports(config, cratelist)?;
 
+    // Each activation gets its own shimdir. Sharing a shimdir between shells
+    // is a correctness bug: re-activation nukes a live shell's PATH.
+    // Deleted on drop, so a crate that fails to load leaves nothing behind.
+    let shimdir = tempfile::Builder::new()
+        .prefix("bulker_")
+        .tempdir()
+        .context("Failed to create shimlink temp directory")?;
+
     let mut has_host_commands = false;
     let mut manifests = Vec::new();
     for cv in &all_cratevars {
@@ -48,7 +48,7 @@ pub fn get_new_path(config: &BulkerConfig, cratelist: &[CrateVars], strict: bool
         if !manifest.manifest.host_commands.is_empty() {
             has_host_commands = true;
         }
-        shimlink::create_shimlink_dir(&manifest, &shimdir)?;
+        shimlink::create_shimlink_dir(&manifest, shimdir.path())?;
         manifests.push(manifest);
     }
 
@@ -57,11 +57,12 @@ pub fn get_new_path(config: &BulkerConfig, cratelist: &[CrateVars], strict: bool
     if strict && has_host_commands {
         let current_path = std::env::var("PATH").unwrap_or_default();
         for manifest in &manifests {
-            shimlink::create_host_command_wrappers(manifest, &shimdir, &current_path)?;
+            shimlink::create_host_command_wrappers(manifest, shimdir.path(), &current_path)?;
         }
     }
 
-    let shimdir_str = shimdir.to_string_lossy().to_string();
+    // Everything loaded: from here on the caller cleans up the shimdir
+    let shimdir_str = shimdir.keep().to_string_lossy().to_string();
 
     let path = if strict {
         if !has_host_commands {
